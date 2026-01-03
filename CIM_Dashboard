@@ -1,0 +1,152 @@
+using System;                    // 這是最基本的箱子，裡面有時間和數字功能
+using System.Collections.Generic; // 這個箱子用來做「資料清單」
+using System.ComponentModel;      // 這是視窗零件的基本設計圖
+using System.Data;                // 這是處理數據用的工具箱
+using System.Drawing;             // 💡 關鍵：這是彩虹筆，負責把燈號塗成紅色、黃色或綠色
+using System.IO;                  // 這是處理檔案（讀寫）的工具箱
+using System.Linq;                // 這是快速搜尋清單資料的工具
+using System.Text;                // 這是文字編碼工具
+using System.Threading.Tasks;     // 這是讓程式可以分身同時工作的魔法
+using System.Windows.Forms;       // 💡 關鍵：這是做視窗、按鈕、表格的工具箱
+using Microsoft.Data.SqlClient;   // 💡 關鍵：這是用來打電話連到 SQL 資料庫的通訊錄
+
+namespace CIM_Dashboard           // 這整包專案的名字叫「CIM 戰情表」
+{
+    public partial class Form1 : Form   // 定義我們的視窗，它繼承了「表單」的所有功能
+    {
+
+        // ------------------- 功能 A：決定機台燈號要亮什麼顏色 -------------------
+        private void UpdateLamp(string machineID, string status)
+        {
+            // 💡 步驟 1：把機台名字（例：EQP-01）變成 UI 上面那個格子的名字（例：pnlEQP01）
+            // Replace("-", "") 是把橫線拿掉，這樣程式才找得到格子
+            string panelName = "pnl" + machineID.Replace("-", "");
+
+            // 💡 步驟 2：在視窗裡搜尋有沒有這個名字的「控制項」（就是那個彩色格子）
+            Control[] controls = this.Controls.Find(panelName, true);
+
+            // 💡 步驟 3：如果找到了，而且它確實是一個 Panel（小格子）
+            if (controls.Length > 0 && controls[0] is Panel pnl)
+            {
+                // 如果文字裡包含「正常」兩個字
+                if (status.Contains("正常"))
+                    pnl.BackColor = Color.LimeGreen; // 把格子塗成亮綠色
+
+                // 如果文字裡包含「、」號，代表有兩個以上的壞掉（例：溫度高、良率低）
+                else if (status.Contains("、"))
+                    pnl.BackColor = Color.Red;       // 嚴重錯誤，把格子塗成紅色
+
+                // 如果只有一個錯誤（既不是正常，也沒有、號）
+                else
+                    pnl.BackColor = Color.Gold;      // 普通警告，把格子塗成金色（黃燈）
+            }
+        }
+
+        // ------------------- 功能 B：把錯誤記下來，寫在視窗底下的表格裡 -------------------
+        private void AddAlarmToGrid(string time, string eq, string status)
+        {
+            // 如果表格裡面還沒有任何一排標題（代表視窗剛打開）
+            if (dgvAlarms.ColumnCount == 0)
+            {
+                dgvAlarms.Columns.Add("Time", "發生時間");   // 建立第一欄，名字叫發生時間
+                dgvAlarms.Columns.Add("EQID", "機台編號");   // 建立第二欄，名字叫機台編號
+                dgvAlarms.Columns.Add("Status", "異常狀態"); // 建立第三欄，名字叫異常狀態
+                dgvAlarms.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill; // 讓格子自動拉寬填滿
+            }
+
+            // 我們只記錄「不正常」的事情，不然表格會被幾萬筆「正常」給洗版
+            if (!status.Contains("正常"))
+            {
+                // 在表格的最上面（第 0 列）插進去這一筆最新的錯誤資料
+                dgvAlarms.Rows.Insert(0, time, eq, status);
+
+                // 如果累積的錯誤超過 10 個了
+                if (dgvAlarms.Rows.Count > 10)
+                    dgvAlarms.Rows.RemoveAt(10); // 把最下面（第 10 個）最舊的刪掉，保持乾淨
+            }
+        }
+
+        public Form1() // 這是視窗的構造器（一開始會跑這裡）
+        {
+            InitializeComponent(); // 把畫面上畫的按鈕、格子通通變出來
+        }
+
+        private void panel2_Paint(object sender, PaintEventArgs e)
+        {
+            // 這是畫圖用的功能，我們目前沒用到，就讓它空著
+        }
+
+
+        // <--- 💡 這裡是戰情表的心臟：每 1 秒會跳動一次，跑去查資料庫 --->
+
+        private int lastProcessedID = 0; // 💡 這是一個「書籤」，紀錄我們讀到資料庫第幾筆了
+
+        private void timer1_Tick(object sender, EventArgs e)
+        {
+            // 設定資料庫的地址，告訴程式要去哪裡搬資料
+            string connString = @"Data Source=DESKTOP-47V9QPM\SQLEXPRESS;Initial Catalog=FactoryDB;Integrated Security=True;TrustServerCertificate=True";
+
+            try // 嘗試做下面的事情，如果有問題（比如資料庫斷線）會跳到 catch
+            {
+                // 使用 using 是為了工作做完會自動把連線關掉，非常有禮貌
+                using (SqlConnection conn = new SqlConnection(connString))
+                {
+                    conn.Open(); // 💡 撥通電話給資料庫：大喊「我要連線囉！」
+
+                    // -------- 第一步：先問資料庫「現在最後一筆資料是多少？」 --------
+                    string checkSql = "SELECT MAX(LogID) FROM ProductionLogs"; // SQL 語法：查出最大的 LogID
+                    int currentMaxID = 0; // 先準備一個變數來存答案
+
+                    using (SqlCommand checkCmd = new SqlCommand(checkSql, conn))
+                    {
+                        var result = checkCmd.ExecuteScalar(); // 真正執行指令，抓出那個最大號碼
+                        if (result != DBNull.Value)            // 如果資料庫裡真的有資料
+                            currentMaxID = Convert.ToInt32(result); // 把號碼變成程式懂的整數
+                    }
+
+                    // -------- 第二步：比對號碼。如果資料庫號碼 > 我手上的書籤，代表有新資料！ --------
+                    if (currentMaxID > lastProcessedID)
+                    {
+                        // 寫一張搜尋單：請給我比「書籤」還要新的所有紀錄
+                        string sql = "SELECT LogID, LogTime, MachineID, Status FROM ProductionLogs WHERE LogID > @lastID ORDER BY LogID ASC";
+
+                        using (SqlCommand cmd = new SqlCommand(sql, conn))
+                        {
+                            // 把書籤的號碼填進 SQL 指令單裡
+                            cmd.Parameters.AddWithValue("@lastID", lastProcessedID);
+
+                            using (SqlDataReader reader = cmd.ExecuteReader()) // 💡 打開讀卡機，開始讀資料
+                            {
+                                while (reader.Read()) // 只要還有一筆資料，就繼續讀下一筆
+                                {
+                                    // 把資料庫裡的每一格資料抓出來存在變數裡
+                                    int id = Convert.ToInt32(reader["LogID"]);   // 讀出身份證號碼
+                                    string time = Convert.ToDateTime(reader["LogTime"])
+                                        .ToString("yyyy/M/d HH:mm:ss");          // 讀出時間，格式化成漂亮的樣子
+                                    string eq = reader["MachineID"].ToString();  // 讀出機台叫什麼名字
+                                    string status = reader["Status"].ToString(); // 讀出現在是正常還是壞掉
+
+                                    // 💡 呼叫剛才寫的功能 A：更新畫面的燈泡顏色
+                                    UpdateLamp(eq, status);
+
+                                    // 💡 如果機台壞掉了，呼叫功能 B：寫在錯誤紀錄表格裡
+                                    if (status != "正常")
+                                        AddAlarmToGrid(time, eq, status);
+
+                                    // 💡 讀完這一筆後，把「書籤」往後移，這樣下一秒才不會重複讀這一筆
+                                    lastProcessedID = id;
+                                }
+                            }
+                        }
+                    }
+                    // 如果沒有新資料，這 1 秒就什麼都不做，讓電腦休息
+                }
+            }
+            catch (Exception ex) // 萬一上面的過程爆炸了（例如網路斷了）
+            {
+                // 把錯誤訊息偷偷印在後台的小視窗裡，不要讓使用者看到亂碼
+                System.Diagnostics.Debug.WriteLine("資料庫讀不到喔: " + ex.Message);
+            }
+        }
+    }
+}
