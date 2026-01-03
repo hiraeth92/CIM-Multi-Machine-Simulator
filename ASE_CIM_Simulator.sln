@@ -1,25 +1,207 @@
-﻿
-Microsoft Visual Studio Solution File, Format Version 12.00
-# Visual Studio Version 17
-VisualStudioVersion = 17.14.36811.4 d17.14
-MinimumVisualStudioVersion = 10.0.40219.1
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ASE_CIM_Simulator", "ASE_CIM_Simulator\ASE_CIM_Simulator.csproj", "{8D39D6CE-CE12-4BDE-949B-460F1C09507D}"
-EndProject
-Global
-	GlobalSection(SolutionConfigurationPlatforms) = preSolution
-		Debug|Any CPU = Debug|Any CPU
-		Release|Any CPU = Release|Any CPU
-	EndGlobalSection
-	GlobalSection(ProjectConfigurationPlatforms) = postSolution
-		{8D39D6CE-CE12-4BDE-949B-460F1C09507D}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
-		{8D39D6CE-CE12-4BDE-949B-460F1C09507D}.Debug|Any CPU.Build.0 = Debug|Any CPU
-		{8D39D6CE-CE12-4BDE-949B-460F1C09507D}.Release|Any CPU.ActiveCfg = Release|Any CPU
-		{8D39D6CE-CE12-4BDE-949B-460F1C09507D}.Release|Any CPU.Build.0 = Release|Any CPU
-	EndGlobalSection
-	GlobalSection(SolutionProperties) = preSolution
-		HideSolutionNode = FALSE
-	EndGlobalSection
-	GlobalSection(ExtensibilityGlobals) = postSolution
-		SolutionGuid = {BEA67C45-7B21-4169-B191-0CEE29B4D9A4}
-	EndGlobalSection
-EndGlobal
+using System;                    // 這是工具箱，裡面有「印出文字」的功能
+using System.IO;                  // 這是工具箱，裡面有「處理檔案」的功能
+using System.Threading;           // 這是工具箱，裡面有「讓程式休息」的功能
+using System.Threading.Tasks;     // 💡 這是魔法工具箱，能讓程式「分身」同時做很多事
+using System.Collections.Generic; // 這是工具箱，用來做「清單」存東西
+using System.Text;                // 這是工具箱，用來處理文字編碼（不讓中文變亂碼）
+using System.Linq;                // 這是工具箱，可以快速對整排機台發號施令
+using Microsoft.Data.SqlClient;   // 這是工具箱，用來連到 SQL 資料庫存資料
+
+class Program
+{
+    // 💡 這是「發言權鎖頭」。當大家都要改螢幕顏色時，拿到鎖的人才能說話，才不會亂套。
+    private static readonly object consoleLock = new object();
+
+    // 1. 設定：告訴程式資料庫住在哪裡（連線字串）
+    static string connString = @"Data Source=DESKTOP-47V9QPM\SQLEXPRESS;Initial Catalog=FactoryDB;Integrated Security=True;TrustServerCertificate=True";
+
+    // 2. 設定：告訴程式要在桌面上存一個叫 production_log.csv 的檔案
+    static string filePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Desktop), "production_log.csv");
+
+    // 💡 這是主開關，async 代表這是一個可以啟動「分身魔法」的起點
+    static async Task Main()
+    {
+        // 如果發現桌面上還沒建立檔案，就先幫它寫上第一行的標題（欄位名稱）
+        if (!File.Exists(filePath))
+            SafeWriteAllText(filePath, "時間,機台ID,溫度,良率,狀態\n");
+
+        // 在黑色視窗印出漂漂亮亮的標題裝飾
+        Console.WriteLine("============================================================================");
+        Console.WriteLine("           ASE CIM - EAP 監控系統 v4.0 (高併發與執行緒安全版)");
+        Console.WriteLine("============================================================================");
+
+        // 設定表格的標頭，PadRight(16) 是指往右留 16 個空格，讓文字排整齊
+        Console.WriteLine($"{"採集時間".PadRight(16)} | {"機台".PadRight(6)} | {"溫度".PadRight(5)} | {"良率".PadRight(4)} | {"狀態"}");
+        Console.WriteLine("----------------------------------------------------------------------------");
+
+        Random rnd = new Random(); // 準備一個變魔術用的隨機數產生器（模擬數據用）
+        string[] machines = { "EQP-01", "EQP-02", "EQP-03" }; // 我們要監控的機台名字清單
+
+        // 啟動 10 次的抓取循環（像巡邏隊巡 10 圈）
+        for (int i = 1; i <= 10; i++)
+        {
+            // 🔥 【核心魔法】：Select 會對清單裡的每台機台「同時」發出工作任務
+            var tasks = machines.Select(async eq =>
+            {
+                // 💡 第一步：準備一個 5 秒後會響的「鬧鐘」
+                var timeoutTask = Task.Delay(5000);
+
+                // 💡 第二步：啟動真正的「去機台抓資料」任務
+                var collectTask = ProcessMachineDataAsync(eq, rnd);
+
+                // 💡 第三步：看是「抓資料」先成功，還是「5 秒鬧鐘」先響（這叫賽跑機制）
+                var completedTask = await Task.WhenAny(collectTask, timeoutTask);
+
+                // 如果賽跑的贏家是「鬧鐘」，代表機台超過 5 秒都沒理我們
+                if (completedTask == timeoutTask)
+                {
+                    // 💡 拿著「發言權鎖頭」，避免別人同時在螢幕上印東西
+                    lock (consoleLock)
+                    {
+                        Console.ForegroundColor = ConsoleColor.Red; // 把字變成紅色
+                        Console.WriteLine($"[逾時警報] {eq} 通訊回應超過 5 秒，系統強制放棄並嘗試下一波。");
+                        Console.ResetColor(); // 顏色改回來，不然之後印的字都會變紅色
+                    }
+                }
+            });
+
+            // 💡 吹哨子集合：等這一波「所有機台」不論成功或超時都跑完了，才准過
+            await Task.WhenAll(tasks);
+
+            // 印出一行線，告訴我們這一圈巡邏完了
+            Console.WriteLine($"-------------------- 第 {i.ToString().PadLeft(2)} 波採集完成 --------------------");
+
+            // 💡 讓管理員休息 2 秒（非同步等待，電腦不會卡死），接著跑下一圈
+            await Task.Delay(2000);
+        }
+
+        // 全部巡邏完畢，顯示通知
+        Console.WriteLine("\n[系統通知] 採集任務結束。");
+        Console.ReadLine(); // 停在畫面上，直到你按下 Enter 鍵
+    }
+
+    // ==========================================
+    // 💡 單一機台處理邏輯（就像一個獨立的工人）
+    // ==========================================
+    static async Task ProcessMachineDataAsync(string eq, Random rnd)
+    {
+        // 模擬機台在遠方，要把資料傳回來需要一點時間（隨機 0.1 到 0.5 秒）
+        await Task.Delay(rnd.Next(100, 500));
+
+        // 抓取現在的時間，格式化成「年-月-日 時:分:秒」
+        string timestamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+
+        // 變魔術隨機產生溫度（80-120度）與良率（0.8-1.0）
+        int temp = rnd.Next(80, 120);
+        double yield = Math.Round(rnd.NextDouble() * 0.2 + 0.8, 2);
+
+        // --- 檢查數據是不是壞掉了 (就像醫生看診) ---
+        List<string> errors = new List<string>(); // 準備一個籃子裝病名
+        if (temp > 105) errors.Add("溫度過高");      // 如果溫度大於 105，丟進籃子
+        if (yield < 0.9) errors.Add("良率偏低");      // 如果良率小於 0.9，丟進籃子
+
+        // 如果籃子沒東西就是「正常」，有東西就用「、」號把它們接在一起
+        string status = errors.Count == 0 ? "正常" : string.Join("、", errors);
+
+        // --- 🎨 讓螢幕亮燈 (執行緒安全版) ---
+        // 💡 這裡一定要「排隊發言」，因為很多工人（機台任務）會同時想改顏色
+        lock (consoleLock)
+        {
+            if (status == "正常")
+                Console.ForegroundColor = ConsoleColor.Green;   // 沒事亮綠燈
+            else if (status.Contains("、"))
+                Console.ForegroundColor = ConsoleColor.Red;     // 兩件以上壞事亮紅燈
+            else
+                Console.ForegroundColor = ConsoleColor.Yellow;  // 一件壞事亮黃燈
+
+            // 把這台機台的診斷結果印出來
+            Console.WriteLine($"{timestamp} | {eq.PadRight(6)} | {temp.ToString().PadRight(4)}°C | {yield.ToString("F2").PadRight(4)} | {status}");
+
+            Console.ResetColor(); // 💡 說完話要把顏色恢復原狀，這是好習慣
+        }
+
+        // --- 把結果記在筆記本（檔案）與大倉庫（資料庫）裡 ---
+        SafeAppendAllText(filePath, $"{timestamp},{eq},{temp},{yield},{status}\n");
+        await SaveToDatabaseAsync(eq, temp, yield, status); // 使用魔法存入資料庫
+    }
+
+    // ==========================================
+    // 💡 非同步資料庫存取（把東西搬進資料庫）
+    // ==========================================
+    static async Task SaveToDatabaseAsync(string eq, int temp, double yield, string status)
+    {
+        // 使用 using 會在搬完東西後自動關門並還鑰匙（省電腦資源）
+        using (SqlConnection conn = new SqlConnection(connString))
+        {
+            try
+            {
+                await conn.OpenAsync(); // 異步開啟：手去開資料庫大門，開門期間我可以去喝水
+
+                // 準備一張 SQL 指令單：把資料塞進 ProductionLogs 桌子裡
+                string sql = "INSERT INTO ProductionLogs (MachineID, Temperature, Yield, Status) VALUES (@eq, @temp, @yield, @status)";
+
+                using (SqlCommand cmd = new SqlCommand(sql, conn))
+                {
+                    // 把數值填進對應的標籤，這可以防止壞人寫奇怪的代碼弄壞資料庫
+                    cmd.Parameters.AddWithValue("@eq", eq);
+                    cmd.Parameters.AddWithValue("@temp", temp);
+                    cmd.Parameters.AddWithValue("@yield", yield);
+                    cmd.Parameters.AddWithValue("@status", status);
+
+                    await cmd.ExecuteNonQueryAsync(); // 真正執行把東西丟進去的動作
+                }
+            }
+            catch (Exception ex)
+            {
+                // 如果失敗了（比如網路斷了），偷偷在後台記下來，不要讓使用者發現
+                System.Diagnostics.Debug.WriteLine($"DB Error: {ex.Message}");
+            }
+        }
+    }
+
+    // --- 🛡️ 檔案安全鎖：如果有人打開 Excel 正在看檔案，我會多試幾次 ---
+    // 💡 這個函式負責「覆蓋舊檔案」或「建立新檔案」，並加上安全鎖
+    static void SafeWriteAllText(string path, string content)
+    {
+        // 1. 啟動一個循環，最多給它 5 次機會試試看
+        for (int i = 0; i < 5; i++)
+        {
+            try
+            {
+                // 2. 嘗試寫入檔案（路徑, 內容, 使用 UTF8 編碼確保中文不亂碼）
+                File.WriteAllText(path, content, Encoding.UTF8);
+
+                // 3. 如果成功寫入，就直接跳出函式，大功告成！
+                return;
+            }
+            catch
+            {
+                // 4. 如果失敗了（例如 Excel 擋住了路），就先休息 0.2 秒再回頭試一次
+                // 就像敲門沒人理，等一下再敲第二次
+                Thread.Sleep(200);
+            }
+        }
+    }
+
+    // 💡 這個函式負責「把新資料接在舊資料後面」，同樣有安全保護
+    static void SafeAppendAllText(string path, string content)
+    {
+        // 1. 同樣設定 5 次重試機會，增加系統的韌性
+        for (int i = 0; i < 5; i++)
+        {
+            try
+            {
+                // 2. 嘗試把新的一列數據「追加」到檔案最後面
+                File.AppendAllText(path, content, Encoding.UTF8);
+
+                // 3. 成功追加資料後，立刻結束函式
+                return;
+            }
+            catch
+            {
+                // 4. 萬一檔案被其他程式佔用（File in use），暫停 0.2 秒後重新循環
+                Thread.Sleep(200);
+            }
+        }
+    }
+}
